@@ -1,0 +1,91 @@
+name: Promote uploaded index variants
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'index*.html'
+      - '!index.html'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: promote-index-main
+  cancel-in-progress: false
+
+jobs:
+  promote:
+    if: github.actor != 'github-actions[bot]'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: true
+
+      - name: Select uploaded variant and replace index.html
+        id: promote
+        shell: bash
+        env:
+          BEFORE: ${{ github.event.before }}
+          AFTER: ${{ github.sha }}
+          EVENT_NAME: ${{ github.event_name }}
+        run: |
+          set -euo pipefail
+          # Recognises index 60.html, index(1).html, index23.html,
+          # index_45.html, index-45.html and index (45).html.
+          pattern='^index[[:space:]_(-]*[0-9]+[[:space:]_)]*\.html$'
+          candidates="$(mktemp)"
+
+          if [[ "$EVENT_NAME" == "push" && "$BEFORE" != "0000000000000000000000000000000000000000" ]]; then
+            git diff --name-only --diff-filter=AM "$BEFORE" "$AFTER" -- '*.html' |
+              while IFS= read -r file; do
+                if [[ "$file" != */* && "$file" =~ $pattern && -f "$file" ]]; then
+                  printf '%s\n' "$file"
+                fi
+              done > "$candidates"
+          fi
+
+          # For manual runs or initial pushes, use the most recently
+          # committed matching file, not an arbitrary filename.
+          if [[ ! -s "$candidates" ]]; then
+            git log --format= --name-only -- '*.html' |
+              while IFS= read -r file; do
+                if [[ "$file" != */* && "$file" =~ $pattern && -f "$file" ]]; then
+                  printf '%s\n' "$file"
+                fi
+              done | head -n 1 > "$candidates" || true
+          fi
+
+          if [[ ! -s "$candidates" ]]; then
+            echo 'No matching index variant found.'
+            echo 'changed=false' >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          # When several variants are uploaded together, choose the last
+          # matching filename in natural version order.
+          source="$(sort -V "$candidates" | tail -n 1)"
+          echo "Promoting: $source -> index.html"
+          cp -- "$source" index.html
+          if git diff --quiet -- index.html; then
+            echo 'index.html already has identical content.'
+            echo 'changed=false' >> "$GITHUB_OUTPUT"
+          else
+            echo 'changed=true' >> "$GITHUB_OUTPUT"
+            echo "source=$source" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Commit updated index.html
+        if: steps.promote.outputs.changed == 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git add -- index.html
+          git commit -m "Update index.html from ${{ steps.promote.outputs.source }}"
+          git push
